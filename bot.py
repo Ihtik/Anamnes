@@ -56,7 +56,7 @@ SOURCES = {
 }
 FRESH_FOR = timedelta(minutes=60)
 ARCHIVE_TARGET = 50
-ARCHIVE_LAST_PAGE = 60
+ARCHIVE_LAST_PAGE = 500
 SCAN_LOCK = asyncio.Lock()
 DELIVERY_LOCK = asyncio.Lock()
 PERSON = re.compile(
@@ -657,6 +657,8 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
             if isinstance(result, Exception):
                 raise result
             for url, title in candidates(name, result):
+                if archive_page is not None and not matching_topics(title):
+                    continue
                 if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
                     continue
                 connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
@@ -715,7 +717,7 @@ async def fill_archive() -> None:
                 success = await scan_once(connection, session, archive_page=page)
             if success:
                 set_setting(connection, "archive:bashinform:next_page", str(page + 1))
-            await asyncio.sleep(10 if success else 60)
+            await asyncio.sleep(1 if success else 60)
 
 
 async def monitor(bot: Bot) -> None:
