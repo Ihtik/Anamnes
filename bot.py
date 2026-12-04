@@ -2,6 +2,8 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from difflib import SequenceMatcher
+import gzip
 import logging
 import os
 import re
@@ -9,6 +11,7 @@ import sqlite3
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.request import Request, urlopen
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -29,6 +32,22 @@ DB_PATH = DATA_DIR / "monitor.sqlite3"
 
 SOURCES = {
     "bashinform": "https://www.bashinform.ru/news",
+    "svoboda": "https://www.svoboda.org/z/24258",
+    "pravitelstvorb": "https://pravitelstvorb.ru/news/",
+    "itbashkortostan": "https://it.bashkortostan.ru/presscenter/news/",
+    "prufy": "https://prufy.ru/",
+    "ufa1": "https://ufa1.ru/",
+    "bashnews": "https://bash.news/",
+    "gtrkrb": "https://gtrkrb.ru/news-list",
+    "igazeta": "https://i-gazeta.com/",
+    "bashgazet": "https://rus.bashgazet.ru/",
+    "realnoe": "https://realnoevremya.ru/region/bashkortostan",
+    "utv": "https://utv.ru/",
+    "bezformata": "https://ufa.bezformata.com/",
+    "kulturarb": "https://kulturarb.ru/ru/news",
+    "gorodufa": "https://gorodufa.ru/about/info/news/",
+    "erbash": "https://bashkortostan.er.ru/activity/news",
+    "mgazeta": "https://mgazeta.com/",
     "glavarb": "https://glavarb.ru/ru/",
     "radiyhabirov": "https://vk.ru/radiyhabirov",
 }
@@ -50,6 +69,21 @@ INDEPENDENCE = re.compile(
     r"развал[а-я ]{0,15}(рф|росси)|самоопределени",
     re.I,
 )
+BASHKORT_ISSUES = re.compile(
+    r"баймакск|алсынов|куштау|политзаключ|политическ[а-я ]{0,12}дел|"
+    r"протест[а-я ]{0,20}башкир|башкир[а-я ]{0,20}протест",
+    re.I,
+)
+AI_TOPIC = re.compile(
+    r"искусственн[а-я ]{0,15}интеллект|нейросет|машинн[а-я ]{0,10}обучен|\bИИ\b",
+    re.I,
+)
+BASHKIR_LANGUAGE = re.compile(
+    r"башкирск[а-я ]{0,10}язык|башҡорт\s+тел[еә]|башкир[а-я ]{0,12}лексик|"
+    r"башкир[а-я ]{0,12}перевод",
+    re.I,
+)
+TAXI_TOPIC = re.compile(r"\bтакси\b|таксист|таксопарк|агрегатор[а-я ]{0,15}такси", re.I)
 REGION = re.compile(r"башкир|башкортостан|уф[аеыу]|республик", re.I)
 
 
@@ -65,6 +99,14 @@ def db() -> sqlite3.Connection:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS pending (url TEXT PRIMARY KEY, found_at TEXT NOT NULL, title TEXT NOT NULL DEFAULT '')"
     )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS older (url TEXT PRIMARY KEY, title TEXT NOT NULL, "
+        "published_at TEXT NOT NULL, source TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, "
+        "body_length INTEGER NOT NULL DEFAULT 0)"
+    )
+    older_columns = {row[1] for row in connection.execute("PRAGMA table_info(older)")}
+    if "body_length" not in older_columns:
+        connection.execute("ALTER TABLE older ADD COLUMN body_length INTEGER NOT NULL DEFAULT 0")
     pending_columns = {row[1] for row in connection.execute("PRAGMA table_info(pending)")}
     if "title" not in pending_columns:
         connection.execute("ALTER TABLE pending ADD COLUMN title TEXT NOT NULL DEFAULT ''")
@@ -74,6 +116,14 @@ def db() -> sqlite3.Connection:
         connection.execute("DELETE FROM pending")
         connection.execute(
             "INSERT INTO settings(key, value) VALUES('freshness_policy', '1')"
+        )
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='older_fallback_policy'"
+    ).fetchone():
+        # Previously skipped older links were stored as seen without their dates.
+        connection.execute("DELETE FROM seen WHERE sent=0")
+        connection.execute(
+            "INSERT INTO settings(key, value) VALUES('older_fallback_policy', '1')"
         )
     connection.commit()
     return connection
@@ -94,6 +144,22 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
 MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
 SOURCE_LABELS = {
     "bashinform": "Башинформ",
+    "svoboda": "Радио Свобода: Башкортостан",
+    "pravitelstvorb": "Правительство Башкортостана",
+    "itbashkortostan": "Минцифры Башкортостана",
+    "prufy": "Пруфы",
+    "ufa1": "УФА1.ру",
+    "bashnews": "Bash.news",
+    "gtrkrb": "ГТРК Башкортостан",
+    "igazeta": "Электрогазета",
+    "bashgazet": "Газета Башкортостан",
+    "realnoe": "Реальное время: Башкортостан",
+    "utv": "UTV",
+    "bezformata": "БезФормата: Уфа",
+    "kulturarb": "Культурный мир Башкортостана",
+    "gorodufa": "Администрация Уфы",
+    "erbash": "Единая Россия: Башкортостан",
+    "mgazeta": "Молодёжная газета",
     "glavarb": "Сайт главы Башкортостана",
     "radiyhabirov": "VK: Радий Хабиров",
 }
@@ -123,10 +189,54 @@ def sources_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
     ])
 
 
+def duplicate_titles(left: str, right: str) -> bool:
+    def normalized(value: str) -> str:
+        return re.sub(r"\s+", " ", re.sub(r"[^а-яёa-z0-9]+", " ", value.casefold())).strip()
+    left, right = normalized(left), normalized(right)
+    if not left or not right:
+        return False
+    return left == right or SequenceMatcher(None, left, right).ratio() >= 0.86
+
+
+def deduplicate(connection: sqlite3.Connection) -> None:
+    rows = connection.execute(
+        "SELECT url, title, published_at, sent, body_length FROM older "
+        "ORDER BY published_at"
+    ).fetchall()
+    groups: list[list[tuple]] = []
+    for row in rows:
+        day = row[2][:10]
+        match = next((group for group in groups
+                      if group[0][2][:10] == day and duplicate_titles(row[1], group[0][1])), None)
+        if match is None:
+            groups.append([row])
+        else:
+            match.append(row)
+    for group in groups:
+        if len(group) < 2:
+            continue
+        already_sent = next((row for row in group if row[3]), None)
+        earliest = min(group, key=lambda row: row[2])
+        fullest = max(group, key=lambda row: row[4])
+        best = already_sent or (fullest if fullest[4] >= max(500, earliest[4] * 1.5)
+                                else earliest)
+        for row in group:
+            if row[0] != best[0]:
+                connection.execute("UPDATE older SET sent=1 WHERE url=?", (row[0],))
+                connection.execute("DELETE FROM pending WHERE url=?", (row[0],))
+    connection.commit()
+
+
 async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int,
                           limit: int | None = None) -> int:
     delivered = 0
-    rows = connection.execute("SELECT url, title, found_at FROM pending ORDER BY found_at").fetchall()
+    rows = connection.execute(
+        "SELECT pending.url, pending.title, pending.found_at FROM pending "
+        "LEFT JOIN older ON older.url=pending.url "
+        "ORDER BY substr(COALESCE(older.published_at, pending.found_at), 1, 10) DESC, "
+        "CASE WHEN older.source IN ('bashinform', 'svoboda', 'pravitelstvorb') THEN 0 ELSE 1 END, "
+        "COALESCE(older.published_at, pending.found_at) DESC"
+    ).fetchall()
     for url, title, found_at in rows:
         if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
             connection.execute("DELETE FROM pending WHERE url=?", (url,))
@@ -134,6 +244,7 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
             continue
         await bot.send_message(chat_id, f"{title or 'Новая публикация'}\n{url}", disable_web_page_preview=True)
         connection.execute("DELETE FROM pending WHERE url=?", (url,))
+        connection.execute("UPDATE older SET sent=1 WHERE url=?", (url,))
         connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
         connection.commit()
         delivered += 1
@@ -142,12 +253,42 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
     return delivered
 
 
+async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) -> bool:
+    enabled = [key for key in SOURCES
+               if setting(connection, f"source:{key}", "on") == "on"]
+    if not enabled:
+        return False
+    placeholders = ",".join("?" for _ in enabled)
+    row = connection.execute(
+        f"SELECT url, title, published_at, source FROM older "
+        f"WHERE sent=0 AND source IN ({placeholders}) "
+        "ORDER BY substr(published_at, 1, 10) DESC, "
+        "CASE WHEN source IN ('bashinform', 'svoboda', 'pravitelstvorb') THEN 0 ELSE 1 END, "
+        "published_at DESC, url LIMIT 1", enabled,
+    ).fetchone()
+    if row is None:
+        return False
+    url, title, published_at, source = row
+    local_date = datetime.fromisoformat(published_at).astimezone(timezone(timedelta(hours=5)))
+    date = (local_date.strftime("%d.%m.%Y") if source in ("itbashkortostan", "bezformata", "kulturarb", "gorodufa")
+            else local_date.strftime("%d.%m.%Y %H:%M UTC+5"))
+    await bot.send_message(
+        chat_id, f"{title or 'Публикация'}\n{url}\nДата публикации: {date}",
+        disable_web_page_preview=True,
+    )
+    connection.execute("UPDATE older SET sent=1 WHERE url=?", (url,))
+    connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
+    connection.commit()
+    return True
+
+
 def normalized_url(base: str, href: str) -> str | None:
     url = urljoin(base, href)
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         return None
-    return urlunsplit((parts.scheme, parts.netloc.lower(), parts.path.rstrip("/"), "", ""))
+    path = parts.path if parts.netloc.lower().endswith("bezformata.com") else parts.path.rstrip("/")
+    return urlunsplit((parts.scheme, parts.netloc.lower(), path, "", ""))
 
 
 def candidates(source: str, html: str) -> list[tuple[str, str]]:
@@ -161,6 +302,41 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
         host = urlsplit(url).netloc
         if source == "bashinform":
             accepted = host.endswith("bashinform.ru") and bool(re.search(r"/news/.+/\d", path))
+        elif source == "svoboda":
+            accepted = host.endswith("svoboda.org") and bool(re.search(r"^/a/.+/\d+\.html$", path))
+        elif source == "prufy":
+            accepted = host == "prufy.ru" and bool(re.search(r"/news/[^/]+/\d+-", path))
+        elif source == "ufa1":
+            accepted = host == "ufa1.ru" and bool(re.search(r"^/text/[^/]+/\d{4}/\d{2}/\d{2}/\d+", path))
+        elif source == "bashnews":
+            accepted = host == "bash.news" and bool(re.search(r"^/news/\d+-", path))
+        elif source == "gtrkrb":
+            accepted = host == "gtrkrb.ru" and bool(re.search(r"/\d{5,}-", path))
+        elif source == "igazeta":
+            accepted = host == "i-gazeta.com" and bool(re.search(r"^/(news|articles)/.+/\d{4}-\d{2}-\d{2}/", path))
+        elif source == "bashgazet":
+            accepted = host == "rus.bashgazet.ru" and bool(re.search(r"^/[^/]+/\d+-[^/]+\.html$", path))
+        elif source == "realnoe":
+            accepted = host == "realnoevremya.ru" and bool(re.search(r"^/(news|articles)/\d{4,}-", path))
+        elif source == "utv":
+            accepted = host == "utv.ru" and bool(re.search(r"^/material/[^/]+", path))
+        elif source == "pravitelstvorb":
+            accepted = host == "pravitelstvorb.ru" and bool(re.search(r"^/news/\d+", path))
+        elif source == "itbashkortostan":
+            accepted = host == "it.bashkortostan.ru" and bool(re.search(r"^/presscenter/news/\d+", path))
+        elif source == "bezformata":
+            accepted = host == "ufa.bezformata.com" and bool(re.search(r"^/listnews/[^/]+/\d+", path))
+        elif source == "kulturarb":
+            accepted = (host == "kulturarb.ru" and bool(re.search(r"^/ru/news/[^/]+", path))
+                        and path not in ("/ru/news/novosti", "/ru/news/arkhiv-novostej",
+                                         "/ru/news/natsproekty", "/ru/news/sobytiya-na-pro-kultura-rf",
+                                         "/ru/news/sobytiya"))
+        elif source == "gorodufa":
+            accepted = host == "gorodufa.ru" and bool(re.search(r"^/about/info/news/\d{8}-", path))
+        elif source == "erbash":
+            accepted = host == "bashkortostan.er.ru" and bool(re.search(r"^/activity/news/[^/]+", path))
+        elif source == "mgazeta":
+            accepted = host == "mgazeta.com" and bool(re.search(r"^/(news|articles)/[^/]+/\d{4}-\d{2}-\d{2}/", path))
         elif source == "glavarb":
             accepted = host.endswith("glavarb.ru") and bool(re.search(r"/news/|/press", path, re.I))
         else:
@@ -168,38 +344,184 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
         if accepted:
             title = anchor.get_text(" ", strip=True)
             if title:
-                found[url] = title
+                found.setdefault(url, title)
     return list(found.items())
 
 
 def relevant(text: str) -> bool:
     return bool((REGION.search(text) and PERSON.search(text) and SUPPORT.search(text))
-                or (REGION.search(text) and INDEPENDENCE.search(text)))
+                or (REGION.search(text) and
+                    (INDEPENDENCE.search(text) or BASHKORT_ISSUES.search(text)
+                     or AI_TOPIC.search(text) or TAXI_TOPIC.search(text)))
+                or BASHKIR_LANGUAGE.search(text))
 
 
 async def fetch(session: aiohttp.ClientSession, url: str) -> str:
+    if urlsplit(url).netloc in ("ufa.bezformata.com", "bashkortostan.er.ru"):
+        def standard_fetch() -> str:
+            request = Request(url, headers={"User-Agent": "Mozilla/5.0",
+                                            "Referer": f"https://{urlsplit(url).netloc}/"})
+            with urlopen(request, timeout=18) as response:
+                raw = response.read()
+                if raw[:2] == b"\x1f\x8b":
+                    raw = gzip.decompress(raw)
+                return raw.decode("utf-8", "replace")
+        return await asyncio.to_thread(standard_fetch)
     async with session.get(url, timeout=aiohttp.ClientTimeout(total=18)) as response:
         response.raise_for_status()
         return await response.text()
 
 
-def publication_time(html: str) -> datetime | None:
-    match = re.search(r'"datePublished"\s*:\s*"([^" ]+)"', html)
-    if not match:
-        return None
-    try:
-        published = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
-        return published.astimezone(timezone.utc) if published.tzinfo else None
-    except ValueError:
-        return None
+def publication_time(html: str, source: str = "") -> datetime | None:
+    match = re.search(r'"datePublished"\s*:\s*"([^"]+)"', html)
+    if match:
+        try:
+            published = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+            return published.astimezone(timezone.utc) if published.tzinfo else None
+        except ValueError:
+            pass
+
+    ufa_tz = timezone(timedelta(hours=5))
+    if source == "pravitelstvorb":
+        soup = BeautifulSoup(html, "html.parser")
+        tag = soup.select_one(".news-detail__date")
+        value = tag.get_text(" ", strip=True).casefold() if tag else ""
+        months = {"янв": 1, "фев": 2, "мар": 3, "апр": 4, "мая": 5,
+                  "июн": 6, "июл": 7, "авг": 8, "сен": 9, "окт": 10,
+                  "ноя": 11, "дек": 12}
+        match = re.search(r"(\d{1,2})\s+([а-яё]+)\.?\s+(\d{4})\s+(\d{1,2}):(\d{2})", value)
+        if match and match.group(2)[:3] in months:
+            day, month, year, hour, minute = match.groups()
+            return datetime(int(year), months[month[:3]], int(day), int(hour),
+                            int(minute), tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "itbashkortostan":
+        match = re.search(r'<time[^>]+datetime=["\'](\d{4})-(\d{2})-(\d{2})["\']', html, re.I)
+        if match:
+            year, month, day = map(int, match.groups())
+            return datetime(year, month, day, tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "bezformata":
+        match = re.search(r'(?:itemprop|property)=["\'](?:datePublished|article:published_time)["\'][^>]+content=["\'](\d{4})-(\d{2})-(\d{2})["\']', html, re.I)
+        if match:
+            year, month, day = map(int, match.groups())
+            return datetime(year, month, day, tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "kulturarb":
+        soup = BeautifulSoup(html, "html.parser")
+        tag = soup.select_one(".element-itemcreated")
+        value = tag.get_text(" ", strip=True).casefold() if tag else ""
+        months = {"января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+                  "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+                  "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12}
+        match = re.search(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", value)
+        if match and match.group(2) in months:
+            day, month, year = match.groups()
+            return datetime(int(year), months[month], int(day), tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "gorodufa":
+        soup = BeautifulSoup(html, "html.parser")
+        tag = soup.select_one('time[itemprop="datePublished"]')
+        value = tag.get_text(" ", strip=True).casefold() if tag else ""
+        months = {"января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+                  "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+                  "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12}
+        match = re.search(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", value)
+        if match and match.group(2) in months:
+            day, month, year = match.groups()
+            return datetime(int(year), months[month], int(day), tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "erbash":
+        soup = BeautifulSoup(html, "html.parser")
+        tag = soup.select_one(".single-news__date")
+        value = tag.get_text(" ", strip=True).casefold() if tag else ""
+        months = {"января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+                  "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+                  "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12}
+        match = re.search(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4}),?\s+(\d{1,2}):(\d{2})", value)
+        if match and match.group(2) in months:
+            day, month, year, hour, minute = match.groups()
+            return datetime(int(year), months[month], int(day), int(hour),
+                            int(minute), tzinfo=ufa_tz).astimezone(timezone.utc)
+    if source == "bashgazet":
+        match = re.search(
+            r'href=["\']https?://rus\.bashgazet\.ru/(\d{4})/(\d{2})/(\d{2})/'
+            r'["\'][^>]*>[^<]*?(\d{1,2}):(\d{2})', html, re.I,
+        )
+        if match:
+            year, month, day, hour, minute = map(int, match.groups())
+            try:
+                return datetime(year, month, day, hour, minute, tzinfo=ufa_tz).astimezone(timezone.utc)
+            except ValueError:
+                return None
+
+    if source == "utv":
+        soup = BeautifulSoup(html, "html.parser")
+        date_tag = soup.select_one(".container-item__metrics .item-date")
+        value = date_tag.get_text(" ", strip=True).casefold() if date_tag else ""
+        now = datetime.now(ufa_tz)
+        time_match = re.search(r"(\d{1,2}):(\d{2})", value)
+        if not time_match:
+            return None
+        hour, minute = map(int, time_match.groups())
+        if "вчера" in value:
+            day = (now - timedelta(days=1)).date()
+        elif "сегодня" in value:
+            day = now.date()
+        else:
+            months = {"января": 1, "февраля": 2, "марта": 3, "апреля": 4,
+                      "мая": 5, "июня": 6, "июля": 7, "августа": 8,
+                      "сентября": 9, "октября": 10, "ноября": 11, "декабря": 12}
+            date_match = re.search(r"(\d{1,2})\s+([а-яё]+)", value)
+            if not date_match or date_match.group(2) not in months:
+                return None
+            try:
+                day = datetime(now.year, months[date_match.group(2)],
+                               int(date_match.group(1))).date()
+            except ValueError:
+                return None
+            if day > now.date():
+                day = day.replace(year=day.year - 1)
+        return datetime(day.year, day.month, day.day, hour, minute,
+                        tzinfo=ufa_tz).astimezone(timezone.utc)
+    return None
 
 
 async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSession) -> None:
     enabled = [(name, url) for name, url in SOURCES.items()
                if setting(connection, f"source:{name}", "on") == "on"]
+    initialized = {name: setting(connection, f"initialized:{name}") == "1"
+                   for name, _ in enabled}
     listings = await asyncio.gather(
         *(fetch(session, url) for _, url in enabled), return_exceptions=True
     )
+    article_limit = asyncio.Semaphore(8)
+
+    async def inspect(name: str, url: str, listing_title: str):
+        async with article_limit:
+            try:
+                article = await fetch(session, url)
+                published = publication_time(article, name)
+                if published is None:
+                    return None
+                age = datetime.now(timezone.utc) - published
+                if age < timedelta(0):
+                    return None
+                content = BeautifulSoup(article, "html.parser")
+                headline = content.find("h1")
+                title = headline.get_text(" ", strip=True) if headline else listing_title
+                for tag in content(["script", "style", "nav", "footer"]):
+                    tag.decompose()
+                body = content.select_one('[itemprop="articleBody"]')
+                if body is None and name == "svoboda":
+                    body = content.select_one(".body-container")
+                if body is None and name == "bashgazet":
+                    body = content.select_one(".stext")
+                if body is None:
+                    body = content.find("article")
+                article_text = (body or content).get_text(" ", strip=True)[:15000]
+                text = title + " " + article_text
+                return (url, title, published, age, len(article_text)) if relevant(text) else None
+            except Exception as error:
+                LOG.warning("Article unavailable %s: %s", url, error)
+                return None
+
+    all_candidates = []
     for (name, _), result in zip(enabled, listings):
         try:
             if isinstance(result, Exception):
@@ -208,29 +530,37 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                 if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
                     continue
                 connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
-                connection.commit()
-                try:
-                    article = await fetch(session, url)
-                    published = publication_time(article)
-                    if published is None:
-                        continue
-                    age = datetime.now(timezone.utc) - published
-                    if not timedelta(0) <= age <= FRESH_FOR:
-                        continue
-                    content = BeautifulSoup(article, "html.parser")
-                    for tag in content(["script", "style", "nav", "footer"]):
-                        tag.decompose()
-                    text = title + " " + content.get_text(" ", strip=True)[:15000]
-                    if relevant(text):
-                        connection.execute(
-                            "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
-                            (url, datetime.now(timezone.utc).isoformat(), title[:250]),
-                        )
-                        connection.commit()
-                except Exception as error:
-                    LOG.warning("Article unavailable %s: %s", url, error)
+                all_candidates.append((name, url, title))
+            connection.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES(?, '1')",
+                (f"initialized:{name}",),
+            )
         except Exception as error:
             LOG.warning("Source unavailable %s: %s", name, error)
+    connection.commit()
+    inspected = await asyncio.gather(
+        *(inspect(name, url, title) for name, url, title in all_candidates)
+    )
+    for (name, _, _), item in zip(all_candidates, inspected):
+        if item is None:
+            continue
+        url, title, published, age, body_length = item
+        connection.execute(
+            "INSERT OR IGNORE INTO older(url, title, published_at, source, body_length) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (url, title[:250], published.isoformat(), name, body_length),
+        )
+        date_only = name in ("itbashkortostan", "bezformata", "kulturarb", "gorodufa")
+        newly_seen_today = (initialized[name] and
+                            published.astimezone(timezone(timedelta(hours=5))).date() ==
+                            datetime.now(timezone(timedelta(hours=5))).date())
+        if (age <= FRESH_FOR and not date_only) or (date_only and newly_seen_today):
+            connection.execute(
+                "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
+                (url, datetime.now(timezone.utc).isoformat(), title[:250]),
+            )
+    connection.commit()
+    deduplicate(connection)
 
 
 async def monitor(bot: Bot) -> None:
@@ -329,9 +659,11 @@ async def main() -> None:
             async with aiohttp.ClientSession(headers=headers) as session:
                 await scan_once(connection, session)
             count = await deliver_pending(connection, bot, message.chat.id, limit=1)
+            if not count:
+                count = int(await deliver_older(connection, bot, message.chat.id))
         connection.close()
         if not count:
-            await message.answer("Свежих материалов по заданным темам пока нет.")
+            await message.answer("Подходящих материалов в доступных источниках пока нет.")
 
     @dispatcher.callback_query(F.data.startswith("frequency:"))
     async def change_frequency(callback: CallbackQuery) -> None:
