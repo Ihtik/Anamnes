@@ -56,7 +56,7 @@ SOURCES = {
 }
 FRESH_FOR = timedelta(minutes=60)
 ARCHIVE_TARGET = 50
-ARCHIVE_LAST_PAGE = 500
+ARCHIVE_LAST_PAGE = 100
 SCAN_LOCK = asyncio.Lock()
 DELIVERY_LOCK = asyncio.Lock()
 PERSON = re.compile(
