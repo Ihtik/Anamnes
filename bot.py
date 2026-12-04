@@ -154,6 +154,15 @@ def db() -> sqlite3.Connection:
         connection.execute("DELETE FROM seen WHERE sent=0")
         connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
         connection.execute("INSERT INTO settings(key, value) VALUES('topic_policy', '1')")
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='headline_policy'"
+    ).fetchone():
+        # Rebuild the unsent reserve using only article headlines for topic matching.
+        connection.execute("DELETE FROM pending")
+        connection.execute("DELETE FROM older WHERE sent=0")
+        connection.execute("DELETE FROM seen WHERE sent=0")
+        connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
+        connection.execute("INSERT INTO settings(key, value) VALUES('headline_policy', '1')")
     connection.commit()
     return connection
 
@@ -433,15 +442,14 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
 
 
 def matching_topics(text: str) -> list[str]:
-    regional = bool(REGION.search(text))
     return [topic for topic, matched in (
-        ("independence", regional and bool(INDEPENDENCE.search(text))),
-        ("bashkort_issues", regional and bool(BASHKORT_ISSUES.search(text))),
-        ("loyalty", regional and bool(PERSON.search(text)) and
+        ("independence", bool(INDEPENDENCE.search(text))),
+        ("bashkort_issues", bool(BASHKORT_ISSUES.search(text))),
+        ("loyalty", bool(PERSON.search(text)) and
          bool(SUPPORT.search(text)) and bool(AUTHORITY.search(text))),
-        ("ai", regional and bool(AI_TOPIC.search(text))),
+        ("ai", bool(AI_TOPIC.search(text))),
         ("bashkir_language", bool(BASHKIR_LANGUAGE.search(text))),
-        ("taxi", regional and bool(TAXI_TOPIC.search(text))),
+        ("taxi", bool(TAXI_TOPIC.search(text))),
     ) if matched]
 
 
@@ -611,6 +619,9 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                 content = BeautifulSoup(article, "html.parser")
                 headline = content.find("h1")
                 title = headline.get_text(" ", strip=True) if headline else listing_title
+                topics = matching_topics(title)
+                if not topics:
+                    return None
                 for tag in content(["script", "style", "nav", "footer"]):
                     tag.decompose()
                 body = content.select_one('[itemprop="articleBody"]')
@@ -635,9 +646,7 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                 else:
                     paragraphs = [p.get_text(" ", strip=True) for p in body.select("p")]
                     article_text = (" ".join(paragraphs) if paragraphs else body.get_text(" ", strip=True))[:15000]
-                text = title + " " + article_text
-                topics = matching_topics(text)
-                return (url, title, published, age, len(article_text), ",".join(topics)) if topics else None
+                return (url, title, published, age, len(article_text), ",".join(topics))
             except Exception as error:
                 LOG.warning("Article unavailable %s: %s", url, error)
                 return None
