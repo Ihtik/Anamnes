@@ -55,6 +55,8 @@ SOURCES = {
     "radiyhabirov": "https://vk.ru/radiyhabirov",
 }
 FRESH_FOR = timedelta(minutes=60)
+ARCHIVE_TARGET = 50
+ARCHIVE_LAST_PAGE = 60
 SCAN_LOCK = asyncio.Lock()
 DELIVERY_LOCK = asyncio.Lock()
 PERSON = re.compile(
@@ -112,6 +114,8 @@ def db() -> sqlite3.Connection:
     older_columns = {row[1] for row in connection.execute("PRAGMA table_info(older)")}
     if "body_length" not in older_columns:
         connection.execute("ALTER TABLE older ADD COLUMN body_length INTEGER NOT NULL DEFAULT 0")
+    if "topics" not in older_columns:
+        connection.execute("ALTER TABLE older ADD COLUMN topics TEXT NOT NULL DEFAULT ''")
     pending_columns = {row[1] for row in connection.execute("PRAGMA table_info(pending)")}
     if "title" not in pending_columns:
         connection.execute("ALTER TABLE pending ADD COLUMN title TEXT NOT NULL DEFAULT ''")
@@ -141,6 +145,15 @@ def db() -> sqlite3.Connection:
         connection.execute(
             "INSERT INTO settings(key, value) VALUES('content_scope_policy', '1')"
         )
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='topic_policy'"
+    ).fetchone():
+        # Older queued rows lack topic labels, so recollect them with the new filter.
+        connection.execute("DELETE FROM pending")
+        connection.execute("DELETE FROM older WHERE sent=0")
+        connection.execute("DELETE FROM seen WHERE sent=0")
+        connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
+        connection.execute("INSERT INTO settings(key, value) VALUES('topic_policy', '1')")
     connection.commit()
     return connection
 
@@ -157,7 +170,26 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
     connection.commit()
 
 
+def source_order(connection: sqlite3.Connection) -> list[str]:
+    saved = setting(connection, "source_order").split(",")
+    return list(dict.fromkeys([key for key in saved if key in SOURCES] + list(SOURCES)))
+
+
+def priority_sql(connection: sqlite3.Connection, column: str) -> str:
+    return ("CASE " + column + " " +
+            " ".join(f"WHEN '{key}' THEN {rank}" for rank, key in enumerate(source_order(connection))) +
+            f" ELSE {len(SOURCES)} END")
+
+
 MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
+TOPIC_LABELS = {
+    "independence": "Независимость республик",
+    "bashkort_issues": "Башкирская общественная повестка",
+    "loyalty": "Лояльность интеллигенции властям",
+    "ai": "Искусственный интеллект",
+    "bashkir_language": "Башкирский язык",
+    "taxi": "Такси",
+}
 SOURCE_LABELS = {
     "bashinform": "Башинформ",
     "svoboda": "Радио Свобода: Башкортостан",
@@ -187,7 +219,8 @@ SOURCE_LABELS = {
 def main_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="Следующий материал")],
-        [KeyboardButton(text="Настройки"), KeyboardButton(text="Источники")],
+        [KeyboardButton(text="Настройки"), KeyboardButton(text="Источники"),
+         KeyboardButton(text="Темы")],
     ], resize_keyboard=True)
 
 
@@ -200,11 +233,34 @@ def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
 
 
 def sources_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
+    order = source_order(connection)
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
             text=("✓ " if setting(connection, f"source:{key}", "on") == "on" else "○ ") + label,
             callback_data=f"source:{key}",
-        )] for key, label in SOURCE_LABELS.items()
+        )] + ([InlineKeyboardButton(text="↑", callback_data=f"move:up:{key}")]
+              if index else []) +
+        ([InlineKeyboardButton(text="↓", callback_data=f"move:down:{key}")]
+         if index < len(order) - 1 else [])
+        for index, key in enumerate(order)
+        for label in [SOURCE_LABELS[key]]
+    ])
+
+
+def topic_enabled(connection: sqlite3.Connection, topic: str) -> bool:
+    return setting(connection, f"topic:{topic}", "off" if topic == "ai" else "on") == "on"
+
+
+def any_topic_enabled(connection: sqlite3.Connection, topics: str) -> bool:
+    return any(topic_enabled(connection, topic) for topic in topics.split(",") if topic in TOPIC_LABELS)
+
+
+def topics_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=("✓ " if topic_enabled(connection, key) else "○ ") + label,
+            callback_data=f"topic:{key}",
+        )] for key, label in TOPIC_LABELS.items()
     ])
 
 
@@ -249,14 +305,16 @@ def deduplicate(connection: sqlite3.Connection) -> None:
 async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int,
                           limit: int | None = None) -> int:
     delivered = 0
+    priority = priority_sql(connection, "older.source")
     rows = connection.execute(
-        "SELECT pending.url, pending.title, pending.found_at FROM pending "
+        "SELECT pending.url, pending.title, pending.found_at, older.topics FROM pending "
         "LEFT JOIN older ON older.url=pending.url "
         "ORDER BY substr(COALESCE(older.published_at, pending.found_at), 1, 10) DESC, "
-        "CASE WHEN older.source IN ('bashinform', 'svoboda', 'pravitelstvorb') THEN 0 ELSE 1 END, "
-        "COALESCE(older.published_at, pending.found_at) DESC"
+        f"{priority}, COALESCE(older.published_at, pending.found_at) DESC"
     ).fetchall()
-    for url, title, found_at in rows:
+    for url, title, found_at, topics in rows:
+        if not any_topic_enabled(connection, topics or ""):
+            continue
         if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
             connection.execute("DELETE FROM pending WHERE url=?", (url,))
             connection.commit()
@@ -278,16 +336,17 @@ async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) 
     if not enabled:
         return False
     placeholders = ",".join("?" for _ in enabled)
-    row = connection.execute(
-        f"SELECT url, title, published_at, source FROM older "
+    priority = priority_sql(connection, "source")
+    rows = connection.execute(
+        f"SELECT url, title, published_at, source, topics FROM older "
         f"WHERE sent=0 AND source IN ({placeholders}) "
         "ORDER BY substr(published_at, 1, 10) DESC, "
-        "CASE WHEN source IN ('bashinform', 'svoboda', 'pravitelstvorb') THEN 0 ELSE 1 END, "
-        "published_at DESC, url LIMIT 1", enabled,
-    ).fetchone()
+        f"{priority}, published_at DESC, url", enabled,
+    ).fetchall()
+    row = next((row for row in rows if any_topic_enabled(connection, row[4])), None)
     if row is None:
         return False
-    url, title, published_at, source = row
+    url, title, published_at, source, _ = row
     local_date = datetime.fromisoformat(published_at).astimezone(timezone(timedelta(hours=5)))
     date = (local_date.strftime("%d.%m.%Y") if source in ("itbashkortostan", "bezformata", "kulturarb", "gorodufa")
             else local_date.strftime("%d.%m.%Y %H:%M UTC+5"))
@@ -373,13 +432,21 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
     return list(found.items())
 
 
+def matching_topics(text: str) -> list[str]:
+    regional = bool(REGION.search(text))
+    return [topic for topic, matched in (
+        ("independence", regional and bool(INDEPENDENCE.search(text))),
+        ("bashkort_issues", regional and bool(BASHKORT_ISSUES.search(text))),
+        ("loyalty", regional and bool(PERSON.search(text)) and
+         bool(SUPPORT.search(text)) and bool(AUTHORITY.search(text))),
+        ("ai", regional and bool(AI_TOPIC.search(text))),
+        ("bashkir_language", bool(BASHKIR_LANGUAGE.search(text))),
+        ("taxi", regional and bool(TAXI_TOPIC.search(text))),
+    ) if matched]
+
+
 def relevant(text: str) -> bool:
-    return bool((REGION.search(text) and PERSON.search(text) and SUPPORT.search(text)
-                 and AUTHORITY.search(text))
-                or (REGION.search(text) and
-                    (INDEPENDENCE.search(text) or BASHKORT_ISSUES.search(text)
-                     or AI_TOPIC.search(text) or TAXI_TOPIC.search(text)))
-                or BASHKIR_LANGUAGE.search(text))
+    return bool(matching_topics(text))
 
 
 async def fetch(session: aiohttp.ClientSession, url: str) -> str:
@@ -518,9 +585,12 @@ def publication_time(html: str, source: str = "") -> datetime | None:
     return None
 
 
-async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSession) -> None:
-    enabled = [(name, url) for name, url in SOURCES.items()
-               if setting(connection, f"source:{name}", "on") == "on"]
+async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSession,
+                    archive_page: int | None = None) -> bool:
+    enabled = ([("bashinform", f"{SOURCES['bashinform']}?page={archive_page}")]
+               if archive_page is not None else
+               [(name, SOURCES[name]) for name in source_order(connection)
+                if setting(connection, f"source:{name}", "on") == "on"])
     initialized = {name: setting(connection, f"initialized:{name}") == "1"
                    for name, _ in enabled}
     listings = await asyncio.gather(
@@ -566,7 +636,8 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                     paragraphs = [p.get_text(" ", strip=True) for p in body.select("p")]
                     article_text = (" ".join(paragraphs) if paragraphs else body.get_text(" ", strip=True))[:15000]
                 text = title + " " + article_text
-                return (url, title, published, age, len(article_text)) if relevant(text) else None
+                topics = matching_topics(text)
+                return (url, title, published, age, len(article_text), ",".join(topics)) if topics else None
             except Exception as error:
                 LOG.warning("Article unavailable %s: %s", url, error)
                 return None
@@ -581,10 +652,11 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                     continue
                 connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
                 all_candidates.append((name, url, title))
-            connection.execute(
-                "INSERT OR REPLACE INTO settings(key, value) VALUES(?, '1')",
-                (f"initialized:{name}",),
-            )
+            if archive_page is None:
+                connection.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES(?, '1')",
+                    (f"initialized:{name}",),
+                )
         except Exception as error:
             LOG.warning("Source unavailable %s: %s", name, error)
     connection.commit()
@@ -594,23 +666,47 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
     for (name, _, _), item in zip(all_candidates, inspected):
         if item is None:
             continue
-        url, title, published, age, body_length = item
+        url, title, published, age, body_length, topics = item
         connection.execute(
-            "INSERT OR IGNORE INTO older(url, title, published_at, source, body_length) "
-            "VALUES(?, ?, ?, ?, ?)",
-            (url, title[:250], published.isoformat(), name, body_length),
+            "INSERT OR IGNORE INTO older(url, title, published_at, source, body_length, topics) "
+            "VALUES(?, ?, ?, ?, ?, ?)",
+            (url, title[:250], published.isoformat(), name, body_length, topics),
         )
         date_only = name in ("itbashkortostan", "bezformata", "kulturarb", "gorodufa")
         newly_seen_today = (initialized[name] and
                             published.astimezone(timezone(timedelta(hours=5))).date() ==
                             datetime.now(timezone(timedelta(hours=5))).date())
-        if (age <= FRESH_FOR and not date_only) or (date_only and newly_seen_today):
+        if (archive_page is None and any_topic_enabled(connection, topics) and
+                ((age <= FRESH_FOR and not date_only) or
+                 (date_only and newly_seen_today))):
             connection.execute(
                 "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
                 (url, datetime.now(timezone.utc).isoformat(), title[:250]),
             )
     connection.commit()
     deduplicate(connection)
+    return all(not isinstance(result, Exception) for result in listings)
+
+
+async def fill_archive() -> None:
+    """Collect a reserve of older articles without delaying button presses."""
+    connection = db()
+    headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        while True:
+            page = int(setting(connection, "archive:bashinform:next_page", "2"))
+            reserve = sum(any_topic_enabled(connection, row[0]) for row in connection.execute(
+                "SELECT topics FROM older WHERE sent=0 AND source='bashinform'"
+            ))
+            if (setting(connection, "source:bashinform", "on") != "on" or
+                    reserve >= ARCHIVE_TARGET or page > ARCHIVE_LAST_PAGE):
+                await asyncio.sleep(60)
+                continue
+            async with SCAN_LOCK:
+                success = await scan_once(connection, session, archive_page=page)
+            if success:
+                set_setting(connection, "archive:bashinform:next_page", str(page + 1))
+            await asyncio.sleep(10 if success else 60)
 
 
 async def monitor(bot: Bot) -> None:
@@ -680,7 +776,33 @@ async def main() -> None:
         connection = db()
         keyboard = sources_keyboard(connection)
         connection.close()
-        await message.answer("Источники для обхода:", reply_markup=keyboard)
+        await message.answer("Источники для обхода: нажмите на название, чтобы включить или выключить; стрелки меняют приоритет.", reply_markup=keyboard)
+
+    @dispatcher.message(Command("topics"), F.chat.type == "private")
+    @dispatcher.message(F.text == "Темы", F.chat.type == "private")
+    async def topics(message: Message) -> None:
+        username = (message.from_user.username or "").casefold() if message.from_user else ""
+        if username != ALLOWED_USERNAME:
+            return
+        connection = db()
+        keyboard = topics_keyboard(connection)
+        connection.close()
+        await message.answer("Темы для выдачи:", reply_markup=keyboard)
+
+    @dispatcher.callback_query(F.data.startswith("topic:"))
+    async def toggle_topic(callback: CallbackQuery) -> None:
+        username = (callback.from_user.username or "").casefold()
+        topic = callback.data.removeprefix("topic:") if callback.data else ""
+        if username != ALLOWED_USERNAME or topic not in TOPIC_LABELS:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        set_setting(connection, f"topic:{topic}", "off" if topic_enabled(connection, topic) else "on")
+        keyboard = topics_keyboard(connection)
+        connection.close()
+        await callback.answer("Сохранено")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
 
     @dispatcher.callback_query(F.data.startswith("source:"))
     async def toggle_source(callback: CallbackQuery) -> None:
@@ -698,6 +820,27 @@ async def main() -> None:
         if isinstance(callback.message, Message):
             await callback.message.edit_reply_markup(reply_markup=keyboard)
 
+    @dispatcher.callback_query(F.data.startswith("move:"))
+    async def move_source(callback: CallbackQuery) -> None:
+        username = (callback.from_user.username or "").casefold()
+        parts = (callback.data or "").split(":")
+        if (username != ALLOWED_USERNAME or len(parts) != 3 or
+                parts[1] not in ("up", "down") or parts[2] not in SOURCES):
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        order = source_order(connection)
+        index = order.index(parts[2])
+        target = index + (-1 if parts[1] == "up" else 1)
+        if 0 <= target < len(order):
+            order[index], order[target] = order[target], order[index]
+            set_setting(connection, "source_order", ",".join(order))
+        keyboard = sources_keyboard(connection)
+        connection.close()
+        await callback.answer("Приоритет обновлён")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
+
     @dispatcher.message(Command("next"), F.chat.type == "private")
     @dispatcher.message(F.text == "Следующий материал", F.chat.type == "private")
     async def next_material(message: Message) -> None:
@@ -709,19 +852,9 @@ async def main() -> None:
             count = await deliver_pending(connection, bot, message.chat.id, limit=1)
             if not count:
                 count = int(await deliver_older(connection, bot, message.chat.id))
-        if not count:
-            await message.answer("Проверяю источники…")
-            headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with SCAN_LOCK:
-                    await scan_once(connection, session)
-            async with DELIVERY_LOCK:
-                count = await deliver_pending(connection, bot, message.chat.id, limit=1)
-                if not count:
-                    count = int(await deliver_older(connection, bot, message.chat.id))
         connection.close()
         if not count:
-            await message.answer("Подходящих материалов в доступных источниках пока нет.")
+            await message.answer("Очередь пока пуста. Бот пополняет её в фоновом режиме.")
 
     @dispatcher.callback_query(F.data.startswith("frequency:"))
     async def change_frequency(callback: CallbackQuery) -> None:
@@ -742,10 +875,12 @@ async def main() -> None:
             )
 
     task = asyncio.create_task(monitor(bot))
+    archive_task = asyncio.create_task(fill_archive())
     try:
         await dispatcher.start_polling(bot)
     finally:
         task.cancel()
+        archive_task.cancel()
         await bot.session.close()
 
 
