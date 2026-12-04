@@ -1,25 +1,26 @@
 """Send links to new, relevant public Bashkortostan publications."""
 
 import asyncio
-import json
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import re
 import sqlite3
 from pathlib import Path
+from time import monotonic
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from bs4 import BeautifulSoup
 
 
 LOG = logging.getLogger("bashkort_monitor")
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 ALLOWED_USERNAME = os.getenv("ALLOWED_USERNAME", "kr72z").lstrip("@").casefold()
-POLL_SECONDS = max(30, int(os.getenv("POLL_SECONDS", "30")))
+POLL_SECONDS = max(60, int(os.getenv("POLL_SECONDS", "300")))
 DATA_DIR = Path(os.getenv("DATA_DIR", "/app/data"))
 DB_PATH = DATA_DIR / "monitor.sqlite3"
 
@@ -60,8 +61,42 @@ def db() -> sqlite3.Connection:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS pending (url TEXT PRIMARY KEY, found_at TEXT NOT NULL)"
+    )
     connection.commit()
     return connection
+
+
+def setting(connection: sqlite3.Connection, key: str, default: str = "") -> str:
+    row = connection.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
+    connection.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES(?, ?)", (key, value)
+    )
+    connection.commit()
+
+
+MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
+
+
+def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=("✓ " if key == mode else "") + label,
+                              callback_data=f"frequency:{key}")]
+        for key, label in MODES.items()
+    ])
+
+
+async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int) -> None:
+    for (url,) in connection.execute("SELECT url FROM pending ORDER BY found_at").fetchall():
+        await bot.send_message(chat_id, url, disable_web_page_preview=True)
+        connection.execute("DELETE FROM pending WHERE url=?", (url,))
+        connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
+        connection.commit()
 
 
 def normalized_url(base: str, href: str) -> str | None:
@@ -111,8 +146,10 @@ async def monitor(bot: Bot) -> None:
     headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
+            cycle_started = monotonic()
             chat_row = connection.execute("SELECT value FROM settings WHERE key='chat_id'").fetchone()
             chat_id = int(chat_row[0]) if chat_row else None
+            mode = setting(connection, "frequency", "immediate")
             sample_sent = connection.execute(
                 "SELECT 1 FROM settings WHERE key='first_link_sent'"
             ).fetchone()
@@ -126,9 +163,15 @@ async def monitor(bot: Bot) -> None:
                 )
                 connection.commit()
                 LOG.info("First link sent")
-            for name, listing in SOURCES.items():
+            listings = await asyncio.gather(
+                *(fetch(session, listing) for listing in SOURCES.values()),
+                return_exceptions=True,
+            )
+            for (name, _), result in zip(SOURCES.items(), listings):
                 try:
-                    html = await fetch(session, listing)
+                    if isinstance(result, Exception):
+                        raise result
+                    html = result
                     for url, title in candidates(name, html):
                         if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
                             continue
@@ -146,13 +189,25 @@ async def monitor(bot: Bot) -> None:
                             LOG.warning("Article unavailable %s: %s", url, error)
                             text = title
                         if relevant(text):
-                            await bot.send_message(chat_id, url, disable_web_page_preview=True)
-                            connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
+                            connection.execute(
+                                "INSERT OR IGNORE INTO pending(url, found_at) VALUES(?, ?)",
+                                (url, datetime.now(timezone.utc).isoformat()),
+                            )
                             connection.commit()
                 except Exception as error:
                     LOG.warning("Source unavailable %s: %s", name, error)
+            if chat_id is not None:
+                last = setting(connection, "last_delivery_at")
+                elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last)) if last else timedelta.max
+                due = (mode == "immediate" or
+                       (mode == "hourly" and elapsed >= timedelta(hours=1)) or
+                       (mode == "daily" and elapsed >= timedelta(days=1)))
+                if due:
+                    await deliver_pending(connection, bot, chat_id)
+                    if mode != "immediate":
+                        set_setting(connection, "last_delivery_at", datetime.now(timezone.utc).isoformat())
             first_pass = False
-            await asyncio.sleep(POLL_SECONDS)
+            await asyncio.sleep(max(0, POLL_SECONDS - (monotonic() - cycle_started)))
 
 
 async def main() -> None:
@@ -173,7 +228,38 @@ async def main() -> None:
         )
         connection.commit()
         connection.close()
-        await message.answer("Мониторинг включён. Буду присылать только ссылки на новые материалы.")
+        await message.answer("Мониторинг включён. Настроить частоту можно в /settings.")
+
+    @dispatcher.message(Command("settings"), F.chat.type == "private")
+    async def settings(message: Message) -> None:
+        username = (message.from_user.username or "").casefold() if message.from_user else ""
+        if username != ALLOWED_USERNAME:
+            return
+        connection = db()
+        mode = setting(connection, "frequency", "immediate")
+        connection.close()
+        await message.answer(
+            "Обход источников: каждые 5 минут. Частота отправки ссылок:",
+            reply_markup=settings_keyboard(mode),
+        )
+
+    @dispatcher.callback_query(F.data.startswith("frequency:"))
+    async def change_frequency(callback: CallbackQuery) -> None:
+        username = (callback.from_user.username or "").casefold()
+        mode = callback.data.removeprefix("frequency:") if callback.data else ""
+        if username != ALLOWED_USERNAME or mode not in MODES:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        set_setting(connection, "frequency", mode)
+        set_setting(connection, "last_delivery_at", datetime.now(timezone.utc).isoformat())
+        connection.close()
+        await callback.answer("Сохранено")
+        if callback.message:
+            await callback.message.edit_text(
+                "Обход источников: каждые 5 минут. Частота отправки ссылок:",
+                reply_markup=settings_keyboard(mode),
+            )
 
     task = asyncio.create_task(monitor(bot))
     try:
