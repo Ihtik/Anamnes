@@ -33,6 +33,7 @@ FIRST_LINK = (
     "https://www.bashinform.ru/news/social/2024-01-23/"
     "my-dolzhny-ob-edinitsya-v-bashkirii-zapustili-fleshmob-v-podderzhku-radiya-habirova-3613799"
 )
+FIRST_LINK_TITLE = "Мы должны объединиться: в Башкирии запустили флешмоб в поддержку Радия Хабирова"
 PERSON = re.compile(
     r"писател|поэт|учен|учён|историк|артист|акт[её]р|пев[её]ц|"
     r"художник|режисс[её]р|музыкант|интеллигенц|деятел[ья] культур|"
@@ -62,8 +63,11 @@ def db() -> sqlite3.Connection:
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
     connection.execute(
-        "CREATE TABLE IF NOT EXISTS pending (url TEXT PRIMARY KEY, found_at TEXT NOT NULL)"
+        "CREATE TABLE IF NOT EXISTS pending (url TEXT PRIMARY KEY, found_at TEXT NOT NULL, title TEXT NOT NULL DEFAULT '')"
     )
+    pending_columns = {row[1] for row in connection.execute("PRAGMA table_info(pending)")}
+    if "title" not in pending_columns:
+        connection.execute("ALTER TABLE pending ADD COLUMN title TEXT NOT NULL DEFAULT ''")
     connection.commit()
     return connection
 
@@ -92,8 +96,8 @@ def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
 
 
 async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int) -> None:
-    for (url,) in connection.execute("SELECT url FROM pending ORDER BY found_at").fetchall():
-        await bot.send_message(chat_id, url, disable_web_page_preview=True)
+    for url, title in connection.execute("SELECT url, title FROM pending ORDER BY found_at").fetchall():
+        await bot.send_message(chat_id, f"{title or 'Новая публикация'}\n{url}", disable_web_page_preview=True)
         connection.execute("DELETE FROM pending WHERE url=?", (url,))
         connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
         connection.commit()
@@ -154,7 +158,7 @@ async def monitor(bot: Bot) -> None:
                 "SELECT 1 FROM settings WHERE key='first_link_sent'"
             ).fetchone()
             if chat_id is not None and not sample_sent:
-                await bot.send_message(chat_id, FIRST_LINK, disable_web_page_preview=True)
+                await bot.send_message(chat_id, f"{FIRST_LINK_TITLE}\n{FIRST_LINK}", disable_web_page_preview=True)
                 connection.execute(
                     "INSERT OR REPLACE INTO settings(key, value) VALUES('first_link_sent', '1')"
                 )
@@ -190,8 +194,8 @@ async def monitor(bot: Bot) -> None:
                             text = title
                         if relevant(text):
                             connection.execute(
-                                "INSERT OR IGNORE INTO pending(url, found_at) VALUES(?, ?)",
-                                (url, datetime.now(timezone.utc).isoformat()),
+                                "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
+                                (url, datetime.now(timezone.utc).isoformat(), title[:250]),
                             )
                             connection.commit()
                 except Exception as error:
