@@ -56,6 +56,7 @@ SOURCES = {
 }
 FRESH_FOR = timedelta(minutes=60)
 SCAN_LOCK = asyncio.Lock()
+DELIVERY_LOCK = asyncio.Lock()
 PERSON = re.compile(
     r"\b(?:писател|поэт|уч[её]н(?:ый|ые|ых|ого|ому|ым|ыми|ая|ой|ую)|"
     r"историк|артист|акт[её]р|пев[её]ц|художник|режисс[её]р|музыкант|"
@@ -620,6 +621,7 @@ async def monitor(bot: Bot) -> None:
             cycle_started = monotonic()
             async with SCAN_LOCK:
                 await scan_once(connection, session)
+            async with DELIVERY_LOCK:
                 chat_id_text = setting(connection, "chat_id")
                 if chat_id_text:
                     mode = setting(connection, "frequency", "immediate")
@@ -703,13 +705,20 @@ async def main() -> None:
         if username != ALLOWED_USERNAME:
             return
         connection = db()
-        async with SCAN_LOCK:
-            headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
-            async with aiohttp.ClientSession(headers=headers) as session:
-                await scan_once(connection, session)
+        async with DELIVERY_LOCK:
             count = await deliver_pending(connection, bot, message.chat.id, limit=1)
             if not count:
                 count = int(await deliver_older(connection, bot, message.chat.id))
+        if not count:
+            await message.answer("Проверяю источники…")
+            headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with SCAN_LOCK:
+                    await scan_once(connection, session)
+            async with DELIVERY_LOCK:
+                count = await deliver_pending(connection, bot, message.chat.id, limit=1)
+                if not count:
+                    count = int(await deliver_older(connection, bot, message.chat.id))
         connection.close()
         if not count:
             await message.answer("Подходящих материалов в доступных источниках пока нет.")
