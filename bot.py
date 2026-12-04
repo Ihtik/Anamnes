@@ -92,6 +92,7 @@ BASHKIR_LANGUAGE = re.compile(
 )
 TAXI_TOPIC = re.compile(r"\bтакси\b|таксист|таксопарк|агрегатор[а-я ]{0,15}такси", re.I)
 REGION = re.compile(r"башкир|башкортостан|уф[аеыу]|республик", re.I)
+BASHKIR_KEYWORD = re.compile(r"\bбашкир\w*", re.I)
 
 
 def db() -> sqlite3.Connection:
@@ -163,6 +164,14 @@ def db() -> sqlite3.Connection:
         connection.execute("DELETE FROM seen WHERE sent=0")
         connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
         connection.execute("INSERT INTO settings(key, value) VALUES('headline_policy', '1')")
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='bashkir_keyword_policy'"
+    ).fetchone():
+        connection.execute("DELETE FROM pending")
+        connection.execute("DELETE FROM older WHERE sent=0")
+        connection.execute("DELETE FROM seen WHERE sent=0")
+        connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
+        connection.execute("INSERT INTO settings(key, value) VALUES('bashkir_keyword_policy', '1')")
     connection.commit()
     return connection
 
@@ -192,6 +201,7 @@ def priority_sql(connection: sqlite3.Connection, column: str) -> str:
 
 MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
 TOPIC_LABELS = {
+    "bashkir_keyword": "Башкир*",
     "independence": "Независимость республик",
     "bashkort_issues": "Башкирская общественная повестка",
     "loyalty": "Лояльность интеллигенции властям",
@@ -444,6 +454,7 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
 
 def matching_topics(text: str) -> list[str]:
     return [topic for topic, matched in (
+        ("bashkir_keyword", bool(BASHKIR_KEYWORD.search(text))),
         ("independence", bool(INDEPENDENCE.search(text))),
         ("bashkort_issues", bool(BASHKORT_ISSUES.search(text))),
         ("loyalty", bool(PERSON.search(text)) and
