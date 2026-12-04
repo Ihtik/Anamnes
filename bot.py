@@ -57,16 +57,17 @@ SOURCES = {
 FRESH_FOR = timedelta(minutes=60)
 SCAN_LOCK = asyncio.Lock()
 PERSON = re.compile(
-    r"писател|поэт|учен|учён|историк|артист|акт[её]р|пев[её]ц|"
-    r"художник|режисс[её]р|музыкант|интеллигенц|деятел[ья] культур|"
-    r"профессор|академик|журналист",
+    r"\b(?:писател|поэт|уч[её]н(?:ый|ые|ых|ого|ому|ым|ыми|ая|ой|ую)|"
+    r"историк|артист|акт[её]р|пев[её]ц|художник|режисс[её]р|музыкант|"
+    r"интеллигенц|деятел[ья] культур|профессор|академик|журналист)",
     re.I,
 )
 SUPPORT = re.compile(
-    r"поддерж|одобр|поблагодар|благодарн|высоко оценил|выступил в поддержку|"
-    r"лояльн|хабиров|путин|власт|правительств",
+    r"\b(?:поддерж|одобр|поблагодар|благодарн|высоко оценил|"
+    r"выступил в поддержку|лояльн|похвал|положительно оценил)",
     re.I,
 )
+AUTHORITY = re.compile(r"\b(?:хабиров|путин|власт|правительств|глав[аеыу] республик)", re.I)
 INDEPENDENCE = re.compile(
     r"независимост|суверенитет|распад[а-я ]{0,15}(рф|росси)|"
     r"развал[а-я ]{0,15}(рф|росси)|самоопределени",
@@ -127,6 +128,17 @@ def db() -> sqlite3.Connection:
         connection.execute("DELETE FROM seen WHERE sent=0")
         connection.execute(
             "INSERT INTO settings(key, value) VALUES('older_fallback_policy', '1')"
+        )
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='content_scope_policy'"
+    ).fetchone():
+        # Recheck unsent links after narrowing extraction to the article text.
+        connection.execute("DELETE FROM pending")
+        connection.execute("DELETE FROM older WHERE sent=0 OR url IN "
+                           "(SELECT url FROM seen WHERE sent=0)")
+        connection.execute("DELETE FROM seen WHERE sent=0")
+        connection.execute(
+            "INSERT INTO settings(key, value) VALUES('content_scope_policy', '1')"
         )
     connection.commit()
     return connection
@@ -361,7 +373,8 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
 
 
 def relevant(text: str) -> bool:
-    return bool((REGION.search(text) and PERSON.search(text) and SUPPORT.search(text))
+    return bool((REGION.search(text) and PERSON.search(text) and SUPPORT.search(text)
+                 and AUTHORITY.search(text))
                 or (REGION.search(text) and
                     (INDEPENDENCE.search(text) or BASHKORT_ISSUES.search(text)
                      or AI_TOPIC.search(text) or TAXI_TOPIC.search(text)))
@@ -534,9 +547,23 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                     body = content.select_one(".body-container")
                 if body is None and name == "bashgazet":
                     body = content.select_one(".stext")
+                if body is None and headline is not None and name == "bashinform":
+                    body = headline.parent
+                if body is None and headline is not None:
+                    body = next(
+                        (ancestor for ancestor in headline.parents
+                         if sum(len(p.get_text(" ", strip=True)) for p in ancestor.select("p")) >= 80),
+                        None,
+                    )
                 if body is None:
                     body = content.find("article")
-                article_text = (body or content).get_text(" ", strip=True)[:15000]
+                if body is None:
+                    article_text = ""
+                elif name == "bashinform":
+                    article_text = body.get_text(" ", strip=True)[:15000]
+                else:
+                    paragraphs = [p.get_text(" ", strip=True) for p in body.select("p")]
+                    article_text = (" ".join(paragraphs) if paragraphs else body.get_text(" ", strip=True))[:15000]
                 text = title + " " + article_text
                 return (url, title, published, age, len(article_text)) if relevant(text) else None
             except Exception as error:
