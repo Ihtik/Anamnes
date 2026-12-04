@@ -260,8 +260,9 @@ def topic_enabled(connection: sqlite3.Connection, topic: str) -> bool:
     return setting(connection, f"topic:{topic}", "off" if topic == "ai" else "on") == "on"
 
 
-def any_topic_enabled(connection: sqlite3.Connection, topics: str) -> bool:
-    return any(topic_enabled(connection, topic) for topic in topics.split(",") if topic in TOPIC_LABELS)
+def topics_allowed(connection: sqlite3.Connection, topics: str) -> bool:
+    matched = [topic for topic in topics.split(",") if topic in TOPIC_LABELS]
+    return bool(matched) and all(topic_enabled(connection, topic) for topic in matched)
 
 
 def topics_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
@@ -322,7 +323,7 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
         f"{priority}, COALESCE(older.published_at, pending.found_at) DESC"
     ).fetchall()
     for url, title, found_at, topics in rows:
-        if not any_topic_enabled(connection, topics or ""):
+        if not topics_allowed(connection, topics or ""):
             continue
         if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
             connection.execute("DELETE FROM pending WHERE url=?", (url,))
@@ -352,7 +353,7 @@ async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) 
         "ORDER BY substr(published_at, 1, 10) DESC, "
         f"{priority}, published_at DESC, url", enabled,
     ).fetchall()
-    row = next((row for row in rows if any_topic_enabled(connection, row[4])), None)
+    row = next((row for row in rows if topics_allowed(connection, row[4])), None)
     if row is None:
         return False
     url, title, published_at, source, _ = row
@@ -687,7 +688,7 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
         newly_seen_today = (initialized[name] and
                             published.astimezone(timezone(timedelta(hours=5))).date() ==
                             datetime.now(timezone(timedelta(hours=5))).date())
-        if (archive_page is None and any_topic_enabled(connection, topics) and
+        if (archive_page is None and topics_allowed(connection, topics) and
                 ((age <= FRESH_FOR and not date_only) or
                  (date_only and newly_seen_today))):
             connection.execute(
@@ -706,7 +707,7 @@ async def fill_archive() -> None:
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
             page = int(setting(connection, "archive:bashinform:next_page", "2"))
-            reserve = sum(any_topic_enabled(connection, row[0]) for row in connection.execute(
+            reserve = sum(topics_allowed(connection, row[0]) for row in connection.execute(
                 "SELECT topics FROM older WHERE sent=0 AND source='bashinform'"
             ))
             if (setting(connection, "source:bashinform", "on") != "on" or
