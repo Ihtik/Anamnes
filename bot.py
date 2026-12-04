@@ -13,7 +13,10 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    KeyboardButton, Message, ReplyKeyboardMarkup,
+)
 from bs4 import BeautifulSoup
 
 
@@ -29,11 +32,8 @@ SOURCES = {
     "glavarb": "https://glavarb.ru/ru/",
     "radiyhabirov": "https://vk.ru/radiyhabirov",
 }
-FIRST_LINK = (
-    "https://www.bashinform.ru/news/social/2024-01-23/"
-    "my-dolzhny-ob-edinitsya-v-bashkirii-zapustili-fleshmob-v-podderzhku-radiya-habirova-3613799"
-)
-FIRST_LINK_TITLE = "Мы должны объединиться: в Башкирии запустили флешмоб в поддержку Радия Хабирова"
+FRESH_FOR = timedelta(minutes=60)
+SCAN_LOCK = asyncio.Lock()
 PERSON = re.compile(
     r"писател|поэт|учен|учён|историк|артист|акт[её]р|пев[её]ц|"
     r"художник|режисс[её]р|музыкант|интеллигенц|деятел[ья] культур|"
@@ -68,6 +68,13 @@ def db() -> sqlite3.Connection:
     pending_columns = {row[1] for row in connection.execute("PRAGMA table_info(pending)")}
     if "title" not in pending_columns:
         connection.execute("ALTER TABLE pending ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='freshness_policy'"
+    ).fetchone():
+        connection.execute("DELETE FROM pending")
+        connection.execute(
+            "INSERT INTO settings(key, value) VALUES('freshness_policy', '1')"
+        )
     connection.commit()
     return connection
 
@@ -85,6 +92,18 @@ def set_setting(connection: sqlite3.Connection, key: str, value: str) -> None:
 
 
 MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
+SOURCE_LABELS = {
+    "bashinform": "Башинформ",
+    "glavarb": "Сайт главы Башкортостана",
+    "radiyhabirov": "VK: Радий Хабиров",
+}
+
+
+def main_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(keyboard=[
+        [KeyboardButton(text="Следующий материал")],
+        [KeyboardButton(text="Настройки"), KeyboardButton(text="Источники")],
+    ], resize_keyboard=True)
 
 
 def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
@@ -95,12 +114,32 @@ def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
     ])
 
 
-async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int) -> None:
-    for url, title in connection.execute("SELECT url, title FROM pending ORDER BY found_at").fetchall():
+def sources_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=("✓ " if setting(connection, f"source:{key}", "on") == "on" else "○ ") + label,
+            callback_data=f"source:{key}",
+        )] for key, label in SOURCE_LABELS.items()
+    ])
+
+
+async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int,
+                          limit: int | None = None) -> int:
+    delivered = 0
+    rows = connection.execute("SELECT url, title, found_at FROM pending ORDER BY found_at").fetchall()
+    for url, title, found_at in rows:
+        if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
+            connection.execute("DELETE FROM pending WHERE url=?", (url,))
+            connection.commit()
+            continue
         await bot.send_message(chat_id, f"{title or 'Новая публикация'}\n{url}", disable_web_page_preview=True)
         connection.execute("DELETE FROM pending WHERE url=?", (url,))
         connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
         connection.commit()
+        delivered += 1
+        if limit is not None and delivered >= limit:
+            break
+    return delivered
 
 
 def normalized_url(base: str, href: str) -> str | None:
@@ -144,73 +183,76 @@ async def fetch(session: aiohttp.ClientSession, url: str) -> str:
         return await response.text()
 
 
+def publication_time(html: str) -> datetime | None:
+    match = re.search(r'"datePublished"\s*:\s*"([^" ]+)"', html)
+    if not match:
+        return None
+    try:
+        published = datetime.fromisoformat(match.group(1).replace("Z", "+00:00"))
+        return published.astimezone(timezone.utc) if published.tzinfo else None
+    except ValueError:
+        return None
+
+
+async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSession) -> None:
+    enabled = [(name, url) for name, url in SOURCES.items()
+               if setting(connection, f"source:{name}", "on") == "on"]
+    listings = await asyncio.gather(
+        *(fetch(session, url) for _, url in enabled), return_exceptions=True
+    )
+    for (name, _), result in zip(enabled, listings):
+        try:
+            if isinstance(result, Exception):
+                raise result
+            for url, title in candidates(name, result):
+                if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
+                    continue
+                connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
+                connection.commit()
+                try:
+                    article = await fetch(session, url)
+                    published = publication_time(article)
+                    if published is None:
+                        continue
+                    age = datetime.now(timezone.utc) - published
+                    if not timedelta(0) <= age <= FRESH_FOR:
+                        continue
+                    content = BeautifulSoup(article, "html.parser")
+                    for tag in content(["script", "style", "nav", "footer"]):
+                        tag.decompose()
+                    text = title + " " + content.get_text(" ", strip=True)[:15000]
+                    if relevant(text):
+                        connection.execute(
+                            "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
+                            (url, datetime.now(timezone.utc).isoformat(), title[:250]),
+                        )
+                        connection.commit()
+                except Exception as error:
+                    LOG.warning("Article unavailable %s: %s", url, error)
+        except Exception as error:
+            LOG.warning("Source unavailable %s: %s", name, error)
+
+
 async def monitor(bot: Bot) -> None:
     connection = db()
-    first_pass = connection.execute("SELECT COUNT(*) FROM seen").fetchone()[0] == 0
     headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
             cycle_started = monotonic()
-            chat_row = connection.execute("SELECT value FROM settings WHERE key='chat_id'").fetchone()
-            chat_id = int(chat_row[0]) if chat_row else None
-            mode = setting(connection, "frequency", "immediate")
-            sample_sent = connection.execute(
-                "SELECT 1 FROM settings WHERE key='first_link_sent'"
-            ).fetchone()
-            if chat_id is not None and not sample_sent:
-                await bot.send_message(chat_id, f"{FIRST_LINK_TITLE}\n{FIRST_LINK}", disable_web_page_preview=True)
-                connection.execute(
-                    "INSERT OR REPLACE INTO settings(key, value) VALUES('first_link_sent', '1')"
-                )
-                connection.execute(
-                    "INSERT OR REPLACE INTO seen(url, sent) VALUES(?, 1)", (FIRST_LINK,)
-                )
-                connection.commit()
-                LOG.info("First link sent")
-            listings = await asyncio.gather(
-                *(fetch(session, listing) for listing in SOURCES.values()),
-                return_exceptions=True,
-            )
-            for (name, _), result in zip(SOURCES.items(), listings):
-                try:
-                    if isinstance(result, Exception):
-                        raise result
-                    html = result
-                    for url, title in candidates(name, html):
-                        if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
-                            continue
-                        connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
-                        connection.commit()
-                        if first_pass or chat_id is None:
-                            continue
-                        try:
-                            article = await fetch(session, url)
-                            content = BeautifulSoup(article, "html.parser")
-                            for tag in content(["script", "style", "nav", "footer"]):
-                                tag.decompose()
-                            text = title + " " + content.get_text(" ", strip=True)[:15000]
-                        except Exception as error:
-                            LOG.warning("Article unavailable %s: %s", url, error)
-                            text = title
-                        if relevant(text):
-                            connection.execute(
-                                "INSERT OR IGNORE INTO pending(url, found_at, title) VALUES(?, ?, ?)",
-                                (url, datetime.now(timezone.utc).isoformat(), title[:250]),
-                            )
-                            connection.commit()
-                except Exception as error:
-                    LOG.warning("Source unavailable %s: %s", name, error)
-            if chat_id is not None:
-                last = setting(connection, "last_delivery_at")
-                elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last)) if last else timedelta.max
-                due = (mode == "immediate" or
-                       (mode == "hourly" and elapsed >= timedelta(hours=1)) or
-                       (mode == "daily" and elapsed >= timedelta(days=1)))
-                if due:
-                    await deliver_pending(connection, bot, chat_id)
-                    if mode != "immediate":
-                        set_setting(connection, "last_delivery_at", datetime.now(timezone.utc).isoformat())
-            first_pass = False
+            async with SCAN_LOCK:
+                await scan_once(connection, session)
+                chat_id_text = setting(connection, "chat_id")
+                if chat_id_text:
+                    mode = setting(connection, "frequency", "immediate")
+                    last = setting(connection, "last_delivery_at")
+                    elapsed = (datetime.now(timezone.utc) - datetime.fromisoformat(last)) if last else timedelta.max
+                    due = (mode == "immediate" or
+                           (mode == "hourly" and elapsed >= timedelta(hours=1)) or
+                           (mode == "daily" and elapsed >= timedelta(days=1)))
+                    if due:
+                        await deliver_pending(connection, bot, int(chat_id_text))
+                        if mode != "immediate":
+                            set_setting(connection, "last_delivery_at", datetime.now(timezone.utc).isoformat())
             await asyncio.sleep(max(0, POLL_SECONDS - (monotonic() - cycle_started)))
 
 
@@ -232,9 +274,10 @@ async def main() -> None:
         )
         connection.commit()
         connection.close()
-        await message.answer("Мониторинг включён. Настроить частоту можно в /settings.")
+        await message.answer("Мониторинг включён. Обход — каждые 5 минут.", reply_markup=main_keyboard())
 
     @dispatcher.message(Command("settings"), F.chat.type == "private")
+    @dispatcher.message(F.text == "Настройки", F.chat.type == "private")
     async def settings(message: Message) -> None:
         username = (message.from_user.username or "").casefold() if message.from_user else ""
         if username != ALLOWED_USERNAME:
@@ -246,6 +289,49 @@ async def main() -> None:
             "Обход источников: каждые 5 минут. Частота отправки ссылок:",
             reply_markup=settings_keyboard(mode),
         )
+
+    @dispatcher.message(Command("sources"), F.chat.type == "private")
+    @dispatcher.message(F.text == "Источники", F.chat.type == "private")
+    async def sources(message: Message) -> None:
+        username = (message.from_user.username or "").casefold() if message.from_user else ""
+        if username != ALLOWED_USERNAME:
+            return
+        connection = db()
+        keyboard = sources_keyboard(connection)
+        connection.close()
+        await message.answer("Источники для обхода:", reply_markup=keyboard)
+
+    @dispatcher.callback_query(F.data.startswith("source:"))
+    async def toggle_source(callback: CallbackQuery) -> None:
+        username = (callback.from_user.username or "").casefold()
+        source = callback.data.removeprefix("source:") if callback.data else ""
+        if username != ALLOWED_USERNAME or source not in SOURCES:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        current = setting(connection, f"source:{source}", "on")
+        set_setting(connection, f"source:{source}", "off" if current == "on" else "on")
+        keyboard = sources_keyboard(connection)
+        connection.close()
+        await callback.answer("Сохранено")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
+
+    @dispatcher.message(Command("next"), F.chat.type == "private")
+    @dispatcher.message(F.text == "Следующий материал", F.chat.type == "private")
+    async def next_material(message: Message) -> None:
+        username = (message.from_user.username or "").casefold() if message.from_user else ""
+        if username != ALLOWED_USERNAME:
+            return
+        connection = db()
+        async with SCAN_LOCK:
+            headers = {"User-Agent": "BashkortostanMonitor/1.0 (public link watcher)"}
+            async with aiohttp.ClientSession(headers=headers) as session:
+                await scan_once(connection, session)
+            count = await deliver_pending(connection, bot, message.chat.id, limit=1)
+        connection.close()
+        if not count:
+            await message.answer("Свежих материалов по заданным темам пока нет.")
 
     @dispatcher.callback_query(F.data.startswith("frequency:"))
     async def change_frequency(callback: CallbackQuery) -> None:
