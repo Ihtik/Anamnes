@@ -48,6 +48,9 @@ SOURCES = {
     "gorodufa": "https://gorodufa.ru/about/info/news/",
     "erbash": "https://bashkortostan.er.ru/activity/news",
     "mgazeta": "https://mgazeta.com/",
+    "gorobzor": "https://gorobzor.ru/novosti",
+    "resbash": "https://resbash.ru/feed",
+    "rbcufa": "https://ufa.rbc.ru/",
     "glavarb": "https://glavarb.ru/ru/",
     "radiyhabirov": "https://vk.ru/radiyhabirov",
 }
@@ -160,6 +163,9 @@ SOURCE_LABELS = {
     "gorodufa": "Администрация Уфы",
     "erbash": "Единая Россия: Башкортостан",
     "mgazeta": "Молодёжная газета",
+    "gorobzor": "ГорОбзор",
+    "resbash": "Республика Башкортостан",
+    "rbcufa": "РБК Уфа",
     "glavarb": "Сайт главы Башкортостана",
     "radiyhabirov": "VK: Радий Хабиров",
 }
@@ -337,6 +343,12 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
             accepted = host == "bashkortostan.er.ru" and bool(re.search(r"^/activity/news/[^/]+", path))
         elif source == "mgazeta":
             accepted = host == "mgazeta.com" and bool(re.search(r"^/(news|articles)/[^/]+/\d{4}-\d{2}-\d{2}/", path))
+        elif source == "gorobzor":
+            accepted = host == "gorobzor.ru" and bool(re.search(r"^/novosti/[^/]+/\d+-", path))
+        elif source == "resbash":
+            accepted = host == "resbash.ru" and bool(re.search(r"^/(news|articles)/[^/]+/\d{4}-\d{2}-\d{2}/", path))
+        elif source == "rbcufa":
+            accepted = host == "ufa.rbc.ru" and bool(re.search(r"^/ufa/\d{2}/\d{2}/\d{4}/[0-9a-f]{24}$", path))
         elif source == "glavarb":
             accepted = host.endswith("glavarb.ru") and bool(re.search(r"/news/|/press", path, re.I))
         else:
@@ -380,6 +392,16 @@ def publication_time(html: str, source: str = "") -> datetime | None:
             return published.astimezone(timezone.utc) if published.tzinfo else None
         except ValueError:
             pass
+
+    if source == "rbcufa":
+        soup = BeautifulSoup(html, "html.parser")
+        tag = soup.select_one('meta[itemprop="datePublished"]')
+        value = tag.get("content", "") if tag else ""
+        try:
+            published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return published.astimezone(timezone.utc) if published.tzinfo else None
+        except ValueError:
+            return None
 
     ufa_tz = timezone(timedelta(hours=5))
     if source == "pravitelstvorb":
