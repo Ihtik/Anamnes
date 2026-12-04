@@ -28,6 +28,10 @@ SOURCES = {
     "glavarb": "https://glavarb.ru/ru/",
     "radiyhabirov": "https://vk.ru/radiyhabirov",
 }
+FIRST_LINK = (
+    "https://www.bashinform.ru/news/social/2024-01-23/"
+    "my-dolzhny-ob-edinitsya-v-bashkirii-zapustili-fleshmob-v-podderzhku-radiya-habirova-3613799"
+)
 PERSON = re.compile(
     r"писател|поэт|учен|учён|историк|артист|акт[её]р|пев[её]ц|"
     r"художник|режисс[её]р|музыкант|интеллигенц|деятел[ья] культур|"
@@ -109,6 +113,19 @@ async def monitor(bot: Bot) -> None:
         while True:
             chat_row = connection.execute("SELECT value FROM settings WHERE key='chat_id'").fetchone()
             chat_id = int(chat_row[0]) if chat_row else None
+            sample_sent = connection.execute(
+                "SELECT 1 FROM settings WHERE key='first_link_sent'"
+            ).fetchone()
+            if chat_id is not None and not sample_sent:
+                await bot.send_message(chat_id, FIRST_LINK, disable_web_page_preview=True)
+                connection.execute(
+                    "INSERT OR REPLACE INTO settings(key, value) VALUES('first_link_sent', '1')"
+                )
+                connection.execute(
+                    "INSERT OR REPLACE INTO seen(url, sent) VALUES(?, 1)", (FIRST_LINK,)
+                )
+                connection.commit()
+                LOG.info("First link sent")
             for name, listing in SOURCES.items():
                 try:
                     html = await fetch(session, listing)
