@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 import gzip
+import hashlib
 import logging
 import os
 import re
@@ -108,6 +109,8 @@ def db() -> sqlite3.Connection:
     connection.execute(
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     )
+    connection.execute("CREATE TABLE IF NOT EXISTS feedback_items (id TEXT PRIMARY KEY, title TEXT NOT NULL)")
+    connection.execute("CREATE TABLE IF NOT EXISTS exclusions (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT UNIQUE NOT NULL)")
     connection.execute(
         "CREATE TABLE IF NOT EXISTS pending (url TEXT PRIMARY KEY, found_at TEXT NOT NULL, title TEXT NOT NULL DEFAULT '')"
     )
@@ -254,11 +257,15 @@ def main_keyboard() -> ReplyKeyboardMarkup:
     ], resize_keyboard=True)
 
 
-def settings_keyboard(mode: str) -> InlineKeyboardMarkup:
+def settings_keyboard(mode: str, all_news: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=("✓ " if key == mode else "") + label,
                               callback_data=f"frequency:{key}")]
         for key, label in MODES.items()
+    ] + [
+        [InlineKeyboardButton(text=("✓ " if all_news else "○ ") + "Все новости без тематических фильтров",
+                              callback_data="all_news")],
+        [InlineKeyboardButton(text="Исключённые новости", callback_data="exclusions")]
     ])
 
 
@@ -282,6 +289,8 @@ def topic_enabled(connection: sqlite3.Connection, topic: str) -> bool:
 
 
 def topics_allowed(connection: sqlite3.Connection, topics: str) -> bool:
+    if setting(connection, "all_news", "off") == "on":
+        return True
     matched = [topic for topic in topics.split(",") if topic in TOPIC_LABELS]
     return bool(matched) and all(topic_enabled(connection, topic) for topic in matched)
 
@@ -314,6 +323,44 @@ def duplicate_titles(left: str, right: str) -> bool:
     if event and event == water_death(right):
         return True
     return left == right or SequenceMatcher(None, left, right).ratio() >= 0.86
+
+
+def similar_news(left: str, right: str) -> bool:
+    if duplicate_titles(left, right):
+        return True
+    # A dislike of a water-death story also covers variants with another victim count.
+    def water_death(value: str) -> bool:
+        return bool(re.search(r"рыбак", value, re.I) and
+                    re.search(r"утон|погиб|\bтела\b", value, re.I))
+    if water_death(left) and water_death(right):
+        return True
+    def words(value: str) -> set[str]:
+        return {word[:5] for word in re.findall(r"[а-яёa-z]+", value.casefold())
+                if len(word) >= 4 and not word.startswith(("башкир", "башкортостан", "республик", "сегодня"))}
+    a, b = words(left), words(right)
+    common = a & b
+    return len(common) >= 2 and len(common) / max(1, min(len(a), len(b))) >= 0.6
+
+
+def excluded(connection: sqlite3.Connection, title: str) -> bool:
+    if setting(connection, "all_news", "off") == "on":
+        return False
+    return any(similar_news(title, row[0]) for row in connection.execute("SELECT title FROM exclusions"))
+
+
+def feedback_keyboard(connection: sqlite3.Connection, url: str, title: str) -> InlineKeyboardMarkup:
+    item = hashlib.sha256(url.encode()).hexdigest()[:20]
+    connection.execute("INSERT OR REPLACE INTO feedback_items(id,title) VALUES(?,?)", (item, title))
+    connection.commit()
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Не показывать похожие", callback_data=f"exclude:{item}")
+    ]])
+
+
+def exclusions_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Вернуть: " + title[:65], callback_data=f"restore:{item}")
+    ] for item, title in connection.execute("SELECT id,title FROM exclusions ORDER BY id DESC")])
 
 
 def deduplicate(connection: sqlite3.Connection) -> None:
@@ -366,11 +413,14 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
             continue
         if not topics_allowed(connection, topics or ""):
             continue
+        if excluded(connection, title):
+            continue
         if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
             connection.execute("DELETE FROM pending WHERE url=?", (url,))
             connection.commit()
             continue
-        await bot.send_message(chat_id, f"{title or 'Новая публикация'}\n{url}", disable_web_page_preview=True)
+        await bot.send_message(chat_id, f"{title or 'Новая публикация'}\n{url}", disable_web_page_preview=True,
+                               reply_markup=feedback_keyboard(connection, url, title))
         connection.execute("DELETE FROM pending WHERE url=?", (url,))
         connection.execute("UPDATE older SET sent=1 WHERE url=?", (url,))
         connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
@@ -395,7 +445,8 @@ async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) 
         "ORDER BY substr(published_at, 1, 10) DESC, "
         f"{priority}, published_at DESC, url", enabled,
     ).fetchall()
-    row = next((row for row in rows if topics_allowed(connection, row[4])), None)
+    row = next((row for row in rows if topics_allowed(connection, row[4]) and
+                not excluded(connection, row[1])), None)
     if row is None:
         return False
     url, title, published_at, source, _ = row
@@ -405,6 +456,7 @@ async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) 
     await bot.send_message(
         chat_id, f"{title or 'Публикация'}\n{url}\nДата публикации: {date}",
         disable_web_page_preview=True,
+        reply_markup=feedback_keyboard(connection, url, title),
     )
     connection.execute("UPDATE older SET sent=1 WHERE url=?", (url,))
     connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
@@ -667,7 +719,7 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                 headline = content.find("h1")
                 title = headline.get_text(" ", strip=True) if headline else listing_title
                 topics = matching_topics(title)
-                if not topics:
+                if not topics and setting(connection, "all_news", "off") != "on":
                     return None
                 for tag in content(["script", "style", "nav", "footer"]):
                     tag.decompose()
@@ -704,7 +756,8 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
             if isinstance(result, Exception):
                 raise result
             for url, title in candidates(name, result):
-                if archive_page is not None and not matching_topics(title):
+                if (archive_page is not None and not matching_topics(title) and
+                        setting(connection, "all_news", "off") != "on"):
                     continue
                 if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
                     continue
@@ -818,11 +871,80 @@ async def main() -> None:
             return
         connection = db()
         mode = setting(connection, "frequency", "immediate")
+        all_news = setting(connection, "all_news", "off") == "on"
         connection.close()
         await message.answer(
             "Обход источников: каждые 5 минут. Частота отправки ссылок:",
-            reply_markup=settings_keyboard(mode),
+            reply_markup=settings_keyboard(mode, all_news),
         )
+
+    @dispatcher.callback_query(F.data == "all_news")
+    async def toggle_all_news(callback: CallbackQuery) -> None:
+        if (callback.from_user.username or "").casefold() != ALLOWED_USERNAME:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        enabled = setting(connection, "all_news", "off") != "on"
+        set_setting(connection, "all_news", "on" if enabled else "off")
+        if enabled:
+            connection.execute("DELETE FROM seen WHERE sent=0 AND url NOT IN (SELECT url FROM older)")
+            connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
+            connection.commit()
+        keyboard = settings_keyboard(setting(connection, "frequency", "immediate"), enabled)
+        connection.close()
+        await callback.answer("Все новости включены" if enabled else "Тематический отбор включён")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_reply_markup(reply_markup=keyboard)
+
+    @dispatcher.callback_query(F.data.startswith("exclude:"))
+    async def exclude_news(callback: CallbackQuery) -> None:
+        if (callback.from_user.username or "").casefold() != ALLOWED_USERNAME:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        item = (callback.data or "").removeprefix("exclude:")
+        row = connection.execute("SELECT title FROM feedback_items WHERE id=?", (item,)).fetchone()
+        if row:
+            connection.execute("INSERT OR IGNORE INTO exclusions(title) VALUES(?)", (row[0],))
+            connection.commit()
+            item_id = connection.execute("SELECT id FROM exclusions WHERE title=?", (row[0],)).fetchone()[0]
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="Отменить исключение", callback_data=f"restore:{item_id}")
+            ]])
+            await callback.answer("Сохранено. В режиме «Все новости» исключения не действуют.", show_alert=True)
+            if isinstance(callback.message, Message):
+                await callback.message.edit_reply_markup(reply_markup=keyboard)
+        else:
+            await callback.answer("Материал не найден")
+        connection.close()
+
+    @dispatcher.callback_query(F.data == "exclusions")
+    async def show_exclusions(callback: CallbackQuery) -> None:
+        if (callback.from_user.username or "").casefold() != ALLOWED_USERNAME:
+            await callback.answer("Недоступно")
+            return
+        connection = db()
+        keyboard = exclusions_keyboard(connection)
+        connection.close()
+        await callback.answer()
+        if isinstance(callback.message, Message):
+            await callback.message.answer("Исключённые новости. Нажмите «Вернуть», чтобы отменить исключение."
+                                          if keyboard.inline_keyboard else "Исключений пока нет.",
+                                          reply_markup=keyboard)
+
+    @dispatcher.callback_query(F.data.startswith("restore:"))
+    async def restore_news(callback: CallbackQuery) -> None:
+        if (callback.from_user.username or "").casefold() != ALLOWED_USERNAME:
+            await callback.answer("Недоступно")
+            return
+        item_id = (callback.data or "").removeprefix("restore:")
+        connection = db()
+        connection.execute("DELETE FROM exclusions WHERE id=?", (item_id,))
+        connection.commit()
+        connection.close()
+        await callback.answer("Исключение отменено")
+        if isinstance(callback.message, Message):
+            await callback.message.edit_reply_markup(reply_markup=None)
 
     @dispatcher.message(Command("sources"), F.chat.type == "private")
     @dispatcher.message(F.text == "Источники", F.chat.type == "private")
@@ -923,12 +1045,13 @@ async def main() -> None:
         connection = db()
         set_setting(connection, "frequency", mode)
         set_setting(connection, "last_delivery_at", datetime.now(timezone.utc).isoformat())
+        all_news = setting(connection, "all_news", "off") == "on"
         connection.close()
         await callback.answer("Сохранено")
         if callback.message:
             await callback.message.edit_text(
                 "Обход источников: каждые 5 минут. Частота отправки ссылок:",
-                reply_markup=settings_keyboard(mode),
+                reply_markup=settings_keyboard(mode, all_news),
             )
 
     task = asyncio.create_task(monitor(bot))
