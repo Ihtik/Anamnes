@@ -304,6 +304,14 @@ def topics_keyboard(connection: sqlite3.Connection) -> InlineKeyboardMarkup:
     ])
 
 
+def topics_description(connection: sqlite3.Connection) -> str:
+    if setting(connection, "all_news", "off") == "on":
+        return ('Включён режим «Все новости». Тематический отбор временно отключён.\n\n'
+                'Выбор тем сохраняется и начнёт действовать после выключения режима '
+                '«Все новости» в настройках.')
+    return "Темы для выдачи:"
+
+
 def duplicate_titles(left: str, right: str) -> bool:
     def normalized(value: str) -> str:
         return re.sub(r"\s+", " ", re.sub(r"[^а-яёa-z0-9]+", " ", value.casefold())).strip()
@@ -965,8 +973,9 @@ async def main() -> None:
             return
         connection = db()
         keyboard = topics_keyboard(connection)
+        description = topics_description(connection)
         connection.close()
-        await message.answer("Темы для выдачи:", reply_markup=keyboard)
+        await message.answer(description, reply_markup=keyboard)
 
     @dispatcher.callback_query(F.data.startswith("topic:"))
     async def toggle_topic(callback: CallbackQuery) -> None:
@@ -978,10 +987,12 @@ async def main() -> None:
         connection = db()
         set_setting(connection, f"topic:{topic}", "off" if topic_enabled(connection, topic) else "on")
         keyboard = topics_keyboard(connection)
+        description = topics_description(connection)
+        all_news = setting(connection, "all_news", "off") == "on"
         connection.close()
-        await callback.answer("Сохранено")
+        await callback.answer("Сохранено для тематического режима" if all_news else "Сохранено")
         if isinstance(callback.message, Message):
-            await callback.message.edit_reply_markup(reply_markup=keyboard)
+            await callback.message.edit_text(description, reply_markup=keyboard)
 
     @dispatcher.callback_query(F.data.startswith("source:"))
     async def toggle_source(callback: CallbackQuery) -> None:
