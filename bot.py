@@ -93,6 +93,10 @@ BASHKIR_LANGUAGE = re.compile(
 TAXI_TOPIC = re.compile(r"\bтакси\b|таксист|таксопарк|агрегатор[а-я ]{0,15}такси", re.I)
 REGION = re.compile(r"башкир|башкортостан|уф[аеыу]|республик", re.I)
 BASHKIR_KEYWORD = re.compile(r"\bбашкир\w*", re.I)
+GRANTS_SCIENCE = re.compile(
+    r"\bгрант\w*|\bнаук\w*|\bнауч\w*|\bуч[её]н\w*|"
+    r"\bисследован\w*|\bисследователь\w*|\bлаборатор\w*|\bРНФ\b|\bРФФИ\b", re.I,
+)
 
 
 def db() -> sqlite3.Connection:
@@ -172,6 +176,12 @@ def db() -> sqlite3.Connection:
         connection.execute("DELETE FROM seen WHERE sent=0")
         connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
         connection.execute("INSERT INTO settings(key, value) VALUES('bashkir_keyword_policy', '1')")
+    if not connection.execute(
+        "SELECT 1 FROM settings WHERE key='grants_science_policy'"
+    ).fetchone():
+        connection.execute("DELETE FROM seen WHERE sent=0 AND url NOT IN (SELECT url FROM older)")
+        connection.execute("DELETE FROM settings WHERE key='archive:bashinform:next_page'")
+        connection.execute("INSERT INTO settings(key, value) VALUES('grants_science_policy', '1')")
     connection.commit()
     return connection
 
@@ -201,6 +211,7 @@ def priority_sql(connection: sqlite3.Connection, column: str) -> str:
 
 MODES = {"immediate": "Сразу после обнаружения", "hourly": "Раз в час", "daily": "Раз в день"}
 TOPIC_LABELS = {
+    "grants_science": "Гранты и наука в Башкортостане",
     "bashkir_keyword": "Башкир*",
     "independence": "Независимость республик",
     "bashkort_issues": "Башкирская общественная повестка",
@@ -290,6 +301,18 @@ def duplicate_titles(left: str, right: str) -> bool:
     left, right = normalized(left), normalized(right)
     if not left or not right:
         return False
+    # Publishers describe the same water death with different verbs.
+    def water_death(value: str) -> str | None:
+        if not (re.search(r"рыбак", value) and
+                re.search(r"утон|погиб|тел[аоы]?\b", value)):
+            return None
+        number = re.search(r"\b(два|двух|двое|2|четыре|четырех|четырёх|четверо|4)\b", value)
+        if not number:
+            return None
+        return "2" if number.group() in ("два", "двух", "двое", "2") else "4"
+    event = water_death(left)
+    if event and event == water_death(right):
+        return True
     return left == right or SequenceMatcher(None, left, right).ratio() >= 0.86
 
 
@@ -300,9 +323,10 @@ def deduplicate(connection: sqlite3.Connection) -> None:
     ).fetchall()
     groups: list[list[tuple]] = []
     for row in rows:
-        day = row[2][:10]
         match = next((group for group in groups
-                      if group[0][2][:10] == day and duplicate_titles(row[1], group[0][1])), None)
+                      if abs(datetime.fromisoformat(group[0][2]) -
+                             datetime.fromisoformat(row[2])) <= timedelta(hours=36)
+                      and duplicate_titles(row[1], group[0][1])), None)
         if match is None:
             groups.append([row])
         else:
@@ -310,7 +334,9 @@ def deduplicate(connection: sqlite3.Connection) -> None:
     for group in groups:
         if len(group) < 2:
             continue
-        already_sent = next((row for row in group if row[3]), None)
+        already_sent = next((row for row in group if connection.execute(
+            "SELECT 1 FROM seen WHERE url=? AND sent=1", (row[0],)
+        ).fetchone()), None)
         earliest = min(group, key=lambda row: row[2])
         fullest = max(group, key=lambda row: row[4])
         best = already_sent or (fullest if fullest[4] >= max(500, earliest[4] * 1.5)
@@ -324,6 +350,7 @@ def deduplicate(connection: sqlite3.Connection) -> None:
 
 async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int,
                           limit: int | None = None) -> int:
+    deduplicate(connection)
     delivered = 0
     priority = priority_sql(connection, "older.source")
     rows = connection.execute(
@@ -333,6 +360,10 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
         f"{priority}, COALESCE(older.published_at, pending.found_at) DESC"
     ).fetchall()
     for url, title, found_at, topics in rows:
+        if connection.execute("SELECT 1 FROM older WHERE url=? AND sent=1", (url,)).fetchone():
+            connection.execute("DELETE FROM pending WHERE url=?", (url,))
+            connection.commit()
+            continue
         if not topics_allowed(connection, topics or ""):
             continue
         if datetime.now(timezone.utc) - datetime.fromisoformat(found_at) > FRESH_FOR:
@@ -351,6 +382,7 @@ async def deliver_pending(connection: sqlite3.Connection, bot: Bot, chat_id: int
 
 
 async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) -> bool:
+    deduplicate(connection)
     enabled = [key for key in SOURCES
                if setting(connection, f"source:{key}", "on") == "on"]
     if not enabled:
@@ -376,6 +408,7 @@ async def deliver_older(connection: sqlite3.Connection, bot: Bot, chat_id: int) 
     )
     connection.execute("UPDATE older SET sent=1 WHERE url=?", (url,))
     connection.execute("UPDATE seen SET sent=1 WHERE url=?", (url,))
+    connection.execute("DELETE FROM pending WHERE url=?", (url,))
     connection.commit()
     return True
 
@@ -454,6 +487,7 @@ def candidates(source: str, html: str) -> list[tuple[str, str]]:
 
 def matching_topics(text: str) -> list[str]:
     return [topic for topic, matched in (
+        ("grants_science", bool(GRANTS_SCIENCE.search(text))),
         ("bashkir_keyword", bool(BASHKIR_KEYWORD.search(text))),
         ("independence", bool(INDEPENDENCE.search(text))),
         ("bashkort_issues", bool(BASHKORT_ISSUES.search(text))),
@@ -622,6 +656,7 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
         async with article_limit:
             try:
                 article = await fetch(session, url)
+                connection.execute("INSERT OR IGNORE INTO seen(url) VALUES(?)", (url,))
                 published = publication_time(article, name)
                 if published is None:
                     return None
@@ -673,7 +708,6 @@ async def scan_once(connection: sqlite3.Connection, session: aiohttp.ClientSessi
                     continue
                 if connection.execute("SELECT 1 FROM seen WHERE url=?", (url,)).fetchone():
                     continue
-                connection.execute("INSERT INTO seen(url) VALUES(?)", (url,))
                 all_candidates.append((name, url, title))
             if archive_page is None:
                 connection.execute(
