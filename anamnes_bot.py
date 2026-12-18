@@ -21,9 +21,14 @@ from apscheduler.triggers.interval import IntervalTrigger
 # --- КОНФИГУРАЦИЯ ---
 BOT_TOKEN = os.environ['BOT_TOKEN']
 DATA_DIR = Path(os.environ.get('DATA_DIR') or '.')
-QUOTES_FILE = DATA_DIR / 'quotes_anamnes.txt'
-if not QUOTES_FILE.is_file():
-    QUOTES_FILE = Path('quotes_anamnes.txt')
+GROUPED_QUOTES_NAME = "quotes_anamnes_blocks.txt"
+LEGACY_QUOTES_NAME = "quotes_anamnes.txt"
+QUOTES_FILE = next(
+    (directory / name for directory in (DATA_DIR, Path("."))
+     for name in (GROUPED_QUOTES_NAME, LEGACY_QUOTES_NAME)
+     if (directory / name).is_file()),
+    Path(LEGACY_QUOTES_NAME),
+)
 ADMIN_ID = 6944462724
 DATA_FILE = DATA_DIR / 'users_data.json'
 INTERVALS = {
@@ -95,20 +100,30 @@ user_settings = load_data()
 # --- ЗАГРУЗКА ЦИТАТ ---
 
 def load_quotes():
-    with QUOTES_FILE.open(encoding="utf-8-sig") as file:
-        quotes = [line.strip() for line in file if line.strip()]
+    source = QUOTES_FILE.read_text(encoding="utf-8-sig")
+    entries = source.split("\n\n") if QUOTES_FILE.name == GROUPED_QUOTES_NAME else source.splitlines()
+    quotes = [entry.strip() for entry in entries if entry.strip()]
     if not quotes:
         raise ValueError(f"В {QUOTES_FILE} нет отрывков")
     return quotes
 
 QUOTES = load_quotes()
 QUOTES_BY_ID = {sha256(quote.encode("utf-8")).hexdigest(): quote for quote in QUOTES}
+QUOTE_COMPONENT_IDS = {
+    quote_id: {sha256(line.encode("utf-8")).hexdigest() for line in quote.splitlines()}
+    for quote_id, quote in QUOTES_BY_ID.items()
+    if "\n" in quote
+}
 QUOTE_LOCKS = defaultdict(asyncio.Lock)
 
 
 def remaining_quote_ids(settings):
     seen = set(settings.get("seen_quote_ids", []))
-    return [quote_id for quote_id in QUOTES_BY_ID if quote_id not in seen]
+    return [
+        quote_id for quote_id in QUOTES_BY_ID
+        if quote_id not in seen
+        and (quote_id not in QUOTE_COMPONENT_IDS or not QUOTE_COMPONENT_IDS[quote_id].issubset(seen))
+    ]
 
 def get_subscription_counts():
     by_frequency = dict.fromkeys(INTERVALS, 0)
